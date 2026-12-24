@@ -20,7 +20,7 @@ on:
       timeout:
         description: '单节点检测超时（秒）'
         required: false
-        default: '25'
+        default: '30'
 
 permissions:
   contents: read
@@ -62,10 +62,11 @@ jobs:
         env:
           CHECK_WORKER: "https://${{ secrets.DOMAIN }}/check?sstp=vpn:vpn@"
           CHECK_CONCURRENCY: ${{ github.event.inputs.concurrency || '24' }}
-          CHECK_TIMEOUT: ${{ github.event.inputs.timeout || '25' }}
+          CHECK_TIMEOUT: ${{ github.event.inputs.timeout || '30' }}
           MAX_CHECK_NODES: ${{ github.event.inputs.max_nodes || '0' }}
           CHECK_RETRIES: '1'
-          EDGE_PER_NODE: '4'
+          EDGE_PER_NODE: '5'
+          MAX_RESIDENTIAL_PER_COUNTRY: '0'
           MIN_SUCCESS_RATIO: '0'
         run: python vpngate.py
 
