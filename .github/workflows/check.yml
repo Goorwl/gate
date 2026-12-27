@@ -70,6 +70,16 @@ jobs:
           MIN_SUCCESS_RATIO: '0'
         run: python vpngate.py
 
+      - name: Run ProxyIP check
+        continue-on-error: true
+        env:
+          PROXYIP_OUT_DIR: public
+          PROXYIP_TOP_N: '2'
+          PROXYIP_TIMEOUT: '8'
+          PROXYIP_WORKERS: '6'
+          PROXYIP_FALLBACK_URL: "https://${{ github.repository_owner }}.github.io/${{ github.event.repository.name }}/proxyip.txt"
+        run: python proxyip.py
+
       - name: Ensure GitHub Pages is enabled
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -136,4 +146,5 @@ jobs:
       - name: Show site URL
         run: |
           echo "订阅地址：https://${{ github.repository_owner }}.github.io/${{ github.event.repository.name }}/nodes.txt"
+          echo "ProxyIP： https://${{ github.repository_owner }}.github.io/${{ github.event.repository.name }}/proxyip.txt"
           echo "仪表盘：  https://${{ github.repository_owner }}.github.io/${{ github.event.repository.name }}/"
