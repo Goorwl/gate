@@ -67,3 +67,28 @@ def test_write_outputs_uses_remote_fallback_when_no_local(tmp_path: Path, monkey
     assert ok is True
     assert lines == ["ProxyIP.SG.CMLiussss.net"]
     assert (tmp_path / "proxyip.txt").read_text(encoding="utf-8") == "ProxyIP.SG.CMLiussss.net\n"
+
+
+def test_probe_proxyip_rejects_pool_with_one_cert_bad_ip(monkeypatch):
+    monkeypatch.setattr(proxyip, "resolve_ipv4s", lambda host, port: ["1.1.1.1", "2.2.2.2"])
+
+    def fake_probe(ip, port, target, timeout, ctx):
+        if ip == "2.2.2.2":
+            return None, 50.0, "cert: Hostname mismatch"
+        return 200, 100.0, ""
+
+    monkeypatch.setattr(proxyip, "probe_single_target", fake_probe)
+    res = proxyip.probe_proxyip("dirty.example.com", 443, targets=(("example.com", frozenset({200})),))
+    assert res["ok"] is False
+    assert res["ips_total"] == 2
+    assert res["ips_ok"] == 1
+    assert res["cert_errors"] == 1
+    assert "2.2.2.2" in res["bad_ips"]
+
+
+def test_probe_proxyip_rejects_oversized_pool(monkeypatch):
+    monkeypatch.setattr(proxyip, "resolve_ipv4s", lambda host, port: [f"10.0.0.{i}" for i in range(1, 20)])
+    res = proxyip.probe_proxyip("huge.example.com", 443, max_ips=16)
+    assert res["ok"] is False
+    assert res["ips_total"] == 19
+    assert res["ips_checked"] == 0

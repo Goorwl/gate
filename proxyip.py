@@ -152,39 +152,118 @@ def probe_single_target(
                 pass
 
 
+def resolve_ipv4s(host: str, port: int) -> list[str]:
+    """Return sorted unique IPv4 addresses for host (handles IPv4 literals too)."""
+    infos = socket.getaddrinfo(host, port, socket.AF_INET, socket.SOCK_STREAM)
+    return sorted({str(info[4][0]) for info in infos})
+
+
 def probe_proxyip(
     host: str,
     port: int,
     timeout: float = 8.0,
     targets: tuple[tuple[str, frozenset[int]], ...] = PROBE_TARGETS,
     ssl_ctx: ssl.SSLContext | None = None,
+    max_ips: int = 16,
 ) -> dict:
-    """Verify one ProxyIP candidate against every required Cloudflare-hosted target."""
+    """Verify every resolved IPv4 of one ProxyIP candidate against all targets."""
     ctx = ssl_ctx or ssl.create_default_context()
     statuses: dict[str, int | None] = {}
     errors: dict[str, str] = {}
+    bad_ips: dict[str, str] = {}
     latencies: list[float] = []
-    ok = True
-    for target_host, allowed in targets:
-        code, ms, err = probe_single_target(host, port, target_host, timeout, ctx)
-        statuses[target_host] = code
-        latencies.append(ms)
-        if err:
+    cert_errors = 0
+
+    try:
+        ips = resolve_ipv4s(host, port)
+    except Exception as exc:
+        err = f"{type(exc).__name__}: {exc}"
+        for target_host, _ in targets:
+            statuses[target_host] = None
             errors[target_host] = err
-            ok = False
-        elif code not in allowed:
-            errors[target_host] = f"HTTP {code}"
-            ok = False
+        return {
+            "entry": format_entry(host, port),
+            "host": host,
+            "port": port,
+            "ok": False,
+            "avg_ms": 0.0,
+            "ips_total": 0,
+            "ips_checked": 0,
+            "ips_ok": 0,
+            "cert_errors": 0,
+            "statuses": statuses,
+            "errors": errors,
+        }
+
+    ips_total = len(ips)
+    # Huge round-robin pools (e.g. 50-100 IPs) frequently mix dead or cert-mismatching IPs.
+    if ips_total > max(1, max_ips):
+        msg = f"pool too large ({ips_total} > {max_ips} IPv4s)"
+        for target_host, _ in targets:
+            statuses[target_host] = None
+            errors[target_host] = msg
+        return {
+            "entry": format_entry(host, port),
+            "host": host,
+            "port": port,
+            "ok": False,
+            "avg_ms": 0.0,
+            "ips_total": ips_total,
+            "ips_checked": 0,
+            "ips_ok": 0,
+            "cert_errors": 0,
+            "statuses": statuses,
+            "errors": errors,
+        }
+
+    ips_ok = 0
+    ips_checked = 0
+    for ip in ips:
+        ips_checked += 1
+        ip_ok = True
+        for target_host, allowed in targets:
+            code, ms, err = probe_single_target(ip, port, target_host, timeout, ctx)
+            latencies.append(ms)
+            if target_host not in statuses or statuses[target_host] is None:
+                statuses[target_host] = code
+            if err:
+                ip_ok = False
+                if err.startswith("cert:"):
+                    cert_errors += 1
+                err_msg = f"{ip}: {err}"
+                errors.setdefault(target_host, err_msg)
+                bad_ips.setdefault(ip, f"{target_host}: {err}")
+                break
+            if code not in allowed:
+                ip_ok = False
+                err_msg = f"{ip}: HTTP {code}"
+                errors.setdefault(target_host, err_msg)
+                bad_ips.setdefault(ip, f"{target_host}: HTTP {code}")
+                break
+        if ip_ok:
+            ips_ok += 1
+        else:
+            # Stop early on first bad IP so dirty pools fail fast.
+            break
+
+    ok = ips_total > 0 and ips_ok == ips_total and cert_errors == 0 and not errors
     avg_ms = round(sum(latencies) / len(latencies), 1) if latencies else 0.0
-    return {
+    result = {
         "entry": format_entry(host, port),
         "host": host,
         "port": port,
         "ok": ok,
         "avg_ms": avg_ms,
+        "ips_total": ips_total,
+        "ips_checked": ips_checked,
+        "ips_ok": ips_ok,
+        "cert_errors": cert_errors,
         "statuses": statuses,
         "errors": errors,
     }
+    if bad_ips:
+        result["bad_ips"] = bad_ips
+    return result
 
 
 def select_best(results: Iterable[dict], top_n: int = 2) -> list[dict]:
@@ -270,6 +349,7 @@ def main() -> int:
     top_n = max(1, int(os.getenv("PROXYIP_TOP_N", "2") or "2"))
     timeout = max(2.0, float(os.getenv("PROXYIP_TIMEOUT", "8.0") or "8.0"))
     workers = max(1, int(os.getenv("PROXYIP_WORKERS", "6") or "6"))
+    max_ips = max(1, int(os.getenv("PROXYIP_MAX_IPS", "16") or "16"))
     fallback_url = os.getenv("PROXYIP_FALLBACK_URL", "").strip()
     candidates = load_candidates(os.getenv("PROXYIP_CANDIDATES", ""))
 
@@ -281,14 +361,19 @@ def main() -> int:
     results: list[dict] = []
     with ThreadPoolExecutor(max_workers=min(workers, len(candidates))) as pool:
         futs = [
-            pool.submit(probe_proxyip, host, port, timeout, PROBE_TARGETS, ssl_ctx)
+            pool.submit(probe_proxyip, host, port, timeout, PROBE_TARGETS, ssl_ctx, max_ips)
             for host, port in candidates
         ]
         for fut in as_completed(futs):
             res = fut.result()
             results.append(res)
             tag = "OK " if res["ok"] else "BAD"
-            detail = f"{res['avg_ms']}ms {res['statuses']}" if res["ok"] else str(res["errors"])
+            ip_stat = f"ips={res.get('ips_ok', 0)}/{res.get('ips_total', 0)}"
+            detail = (
+                f"{res['avg_ms']}ms {ip_stat} {res['statuses']}"
+                if res["ok"]
+                else f"{ip_stat} {res['errors']}"
+            )
             print(f"[ProxyIP {tag}] {res['entry']} -> {detail}")
 
     results.sort(key=lambda r: (0 if r["ok"] else 1, r["avg_ms"], r["entry"]))
